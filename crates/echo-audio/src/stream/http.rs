@@ -64,7 +64,16 @@ fn connect_timeout(network_timeout: Duration) -> Duration {
 fn can_fallback_proxy_candidate(error: &AudioError) -> bool {
     matches!(
         error,
-        AudioError::Http(HttpError::Transport(_) | HttpError::Timeout)
+        AudioError::Http(
+            HttpError::Transport(_)
+                | HttpError::Timeout
+                // A proxy/CDN returning 502 or another server error is a
+                // failed route, not a statement about the source URL. Try the
+                // next configured proxy (including direct) before giving up.
+                | HttpError::Status(502)
+                | HttpError::Status(503)
+                | HttpError::Status(504)
+        )
     )
 }
 
@@ -84,7 +93,16 @@ mod tests {
     }
 
     #[test]
-    fn server_responses_do_not_bypass_the_selected_proxy() {
+    fn transient_server_errors_can_try_the_next_proxy_candidate() {
+        for status in [502, 503, 504] {
+            assert!(can_fallback_proxy_candidate(&AudioError::Http(
+                HttpError::Status(status),
+            )));
+        }
+    }
+
+    #[test]
+    fn definitive_server_responses_do_not_bypass_the_selected_proxy() {
         assert!(!can_fallback_proxy_candidate(&AudioError::Http(
             HttpError::Status(404),
         )));

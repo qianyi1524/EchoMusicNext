@@ -402,40 +402,72 @@ impl HttpAudioSource {
         url: &str,
         recv_timeout: Duration,
     ) -> Result<(Option<u64>, bool, Option<u64>, AsyncReader, bool)> {
-        let response = tokio::time::timeout(
-            recv_timeout,
-            client.get(url).header(header::RANGE, "bytes=0-").send(),
-        )
-        .await
-        .map_err(|_| HttpError::Timeout)?
-        .map_err(|e| HttpError::Transport(e.to_string()))?;
+        // A transient 5xx (most commonly 502 from an upstream CDN) used to be
+        // fatal on the very first probe, while byte-range reconnects already
+        // retry server errors. Give the initial probe the same bounded retry so
+        // a short upstream blip does not surface as a permanent playback error.
+        let mut attempt = 0;
+        loop {
+            let response = tokio::time::timeout(
+                recv_timeout,
+                client.get(url).header(header::RANGE, "bytes=0-").send(),
+            )
+            .await
+            .map_err(|_| HttpError::Timeout)?
+            .map_err(|e| HttpError::Transport(e.to_string()))?;
 
-        let (content_length, range_supported, stream_end) = match response.status() {
-            StatusCode::PARTIAL_CONTENT => {
-                let content_range = Self::parse_and_validate_content_range(&response, 0, None)?;
-                (
-                    content_range.total,
-                    true,
-                    Some(content_range.end.saturating_add(1)),
-                )
+            let status = response.status();
+            if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                && attempt < MAX_RETRIES
+            {
+                let delay = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or_else(|| Duration::from_millis(250 << attempt))
+                    .min(MAX_RETRY_DELAY);
+                attempt += 1;
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    "Initial probe got HTTP {}. Retrying {}/{} after {} ms",
+                    status.as_u16(),
+                    attempt,
+                    MAX_RETRIES,
+                    delay.as_millis()
+                );
+                tokio::time::sleep(delay).await;
+                continue;
             }
-            StatusCode::OK => {
-                let content_length = response.content_length();
-                (content_length, false, content_length)
-            }
-            status => return Err(HttpError::Status(status.as_u16()).into()),
-        };
 
-        #[cfg(feature = "tracing")]
-        tracing::info!("Probing successful. Stream length: {content_length:?} bytes.");
+            let (content_length, range_supported, stream_end) = match status {
+                StatusCode::PARTIAL_CONTENT => {
+                    let content_range = Self::parse_and_validate_content_range(&response, 0, None)?;
+                    (
+                        content_range.total,
+                        true,
+                        Some(content_range.end.saturating_add(1)),
+                    )
+                }
+                StatusCode::OK => {
+                    let content_length = response.content_length();
+                    (content_length, false, content_length)
+                }
+                status => return Err(HttpError::Status(status.as_u16()).into()),
+            };
 
-        let (reader, live) = Self::response_reader(response)?;
-        // Broadcast offsets (and ICY framing bytes) are not a finite file range.
-        Ok(if live {
-            (None, false, None, reader, true)
-        } else {
-            (content_length, range_supported, stream_end, reader, false)
-        })
+            #[cfg(feature = "tracing")]
+            tracing::info!("Probing successful. Stream length: {content_length:?} bytes.");
+
+            let (reader, live) = Self::response_reader(response)?;
+            // Broadcast offsets (and ICY framing bytes) are not a finite file range.
+            return Ok(if live {
+                (None, false, None, reader, true)
+            } else {
+                (content_length, range_supported, stream_end, reader, false)
+            });
+        }
     }
 
     fn parse_content_range(value: &str) -> Option<ContentRange> {
