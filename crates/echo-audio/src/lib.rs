@@ -672,6 +672,17 @@ fn emit_runtime_events(runtime: &PlayerRuntime, events: Vec<PlayerEvent>) {
     );
 }
 
+/// AO pause/preroll signals are periodic and outlive a decode failure. Once a
+/// terminal playback error is published, later AO signals must not flip the
+/// core state back to Buffering/Playing (that would leave the UI stuck showing
+/// "buffering" for a source that can never produce audio).
+fn ao_state_can_drive_core_state(core_state: PlaybackCoreState) -> bool {
+    !matches!(
+        core_state,
+        PlaybackCoreState::Error | PlaybackCoreState::DeviceLost
+    )
+}
+
 fn set_runtime_core_state(
     runtime: &mut PlayerRuntime,
     state: PlaybackCoreState,
@@ -995,6 +1006,16 @@ fn prepare_source_with_output(
                                         return;
                                     };
                                     if !Arc::ptr_eq(&session.shared, &ao_shared) {
+                                        return;
+                                    }
+                                    // A decoding failure emits an `error` event and stores
+                                    // PlaybackCoreState::Error. The AO, however, stays paused
+                                    // with an unfilled buffer and keeps emitting AoState.
+                                    // Letting those signals win would flip Error back to
+                                    // Buffering forever, so the UI reports "buffering" for a
+                                    // source that can never produce audio. Terminal states
+                                    // outrank AO transitions until a new source is loaded.
+                                    if !ao_state_can_drive_core_state(runtime.core_state) {
                                         return;
                                     }
                                     if paused {
@@ -3395,6 +3416,15 @@ mod runtime_state_tests {
         assert!(runtime.source_open_is_current(new_seq, &new_interrupt));
         assert!(runtime.clear_source_open_if_current(new_seq, &new_interrupt));
         assert!(runtime.source_open_interrupt.is_none());
+    }
+
+    #[test]
+    fn ao_state_cannot_resurrect_buffering_after_a_terminal_error() {
+        assert!(!ao_state_can_drive_core_state(PlaybackCoreState::Error));
+        assert!(!ao_state_can_drive_core_state(PlaybackCoreState::DeviceLost));
+        assert!(ao_state_can_drive_core_state(PlaybackCoreState::Buffering));
+        assert!(ao_state_can_drive_core_state(PlaybackCoreState::Playing));
+        assert!(ao_state_can_drive_core_state(PlaybackCoreState::Loading));
     }
 
     #[test]

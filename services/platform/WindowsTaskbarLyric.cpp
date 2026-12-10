@@ -21,6 +21,7 @@
 #include <QMetaObject>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <thread>
 
@@ -678,6 +679,11 @@ struct WindowsTaskbarLyric::Worker
     // object any more.
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     HWND child = nullptr;
+    // Probe-thread-only: a failed SetParent leaves `child` detached, so every
+    // probe tick would queue another remount and flood the log (4579 warnings
+    // in 12 minutes on 0.1.12). Back off repeat attempts; the probe keeps
+    // running and the mount is retried when enough time has elapsed.
+    std::chrono::steady_clock::time_point lastRemountRequest{};
 
     static std::shared_ptr<Worker> &wakeSink()
     {
@@ -965,9 +971,15 @@ struct WindowsTaskbarLyric::Worker
             // Self-healing: Qt may silently recreate the native window (style/
             // format churn), which drops the mount. Detect and re-mount.
             if (child && (!IsWindow(child) || !IsChild(shell, child))) {
-                qCWarning(taskbarLyricLog) << "挂载丢失（窗口重建或被解挂），重新挂载";
-                QMetaObject::invokeMethod(
-                    owner, [owner] { owner->remount(); }, Qt::QueuedConnection);
+                const auto now = std::chrono::steady_clock::now();
+                // Back off to one remount attempt every 5 s. The first request
+                // has a zero timestamp so it still goes through immediately.
+                if (now - lastRemountRequest >= std::chrono::seconds(5)) {
+                    lastRemountRequest = now;
+                    qCWarning(taskbarLyricLog) << "挂载丢失（窗口重建或被解挂），重新挂载";
+                    QMetaObject::invokeMethod(
+                        owner, [owner] { owner->remount(); }, Qt::QueuedConnection);
+                }
             }
             QString reason;
             const bool usable = shell && computeLayout(automation, shell, layout, &reason);
